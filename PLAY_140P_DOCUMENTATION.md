@@ -38,10 +38,15 @@ play_140p "https://youtu.be/..." 1.0x hq
 play_140p "lofi hip hop"
 ```
 
-### 3. Digital Wellbeing Status
+### 3. Digital Wellbeing Status & System Health
 ```bash
 # Check current watch time & cooldown status
 play_140p status
+
+# Run comprehensive system diagnostics & toolchain health check
+play_140p --doctor
+# (or)
+play_140p --self-test
 ```
 
 ### 4. Speech-to-Text Transcription
@@ -59,5 +64,8 @@ play_140p transcribe "https://youtu.be/..."
 
 - **Source Code**: [`play_140p.nim`](file:///home/narayanas/play_140p.nim)
 - **Binary Location**: `~/.local/bin/play_140p`
+- **Configuration File**: `~/.config/play_140p/config.json`
+- **Logs Directory**: `~/.cache/play_140p/logs/` (Latest: `play_140p_latest.log`)
+- **PO Token Provider**: `bgutil-pot` (Rust) with SHA-256 verified integrity
 - **Man Page**: `man play_140p`
 - **Usage Tracker File**: `~/.config/play140p_usage.json`
