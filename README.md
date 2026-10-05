@@ -5,7 +5,7 @@ playback with digital wellbeing, using mpv + yt-dlp.
 
 ## ⚠️ Disclaimer
 
-**Personal utility** — tested on author's setup (Fedora 44, x86_64). 
+**Personal utility** — tested on my own's setup (Fedora 44, x86_64). 
 Not production-ready. Not tested across all Linux distributions.
 
 ## Requirements
