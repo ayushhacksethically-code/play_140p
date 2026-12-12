@@ -1,4 +1,16 @@
-import std/[os, strutils, osproc, json, random, times, strtabs]
+import std/[os, strutils, osproc, json, random, times, strtabs, streams, posix]
+
+# ==============================================================================
+#  POSIX Concurrency Control (flock FFI)
+# ==============================================================================
+
+const
+  LOCK_SH* = 1.cint
+  LOCK_EX* = 2.cint
+  LOCK_NB* = 4.cint
+  LOCK_UN* = 8.cint
+
+proc flock(fd: cint, op: cint): cint {.importc: "flock", header: "<sys/file.h>".}
 
 type
   PkgManager = enum
@@ -123,10 +135,13 @@ proc ensurePythonSpeechRecognition(): bool =
 # ==============================================================================
 
 const
+  PLAY_140P_VERSION* = "1.1.0"
   BGUTIL_POT_VERSION* = "0.8.1"
   BGUTIL_POT_X86_64_SHA256* = "e7c264a574fa2705b6e5dc62283a8a4e80130f27b9d7e9df44e6b09aa6151a87"
   BGUTIL_POT_AARCH64_SHA256* = "4f4a1f681dba45e695e1c14d314517da180a1fd374afd09d634fd80ef6d0284b"
   BGUTIL_PLUGIN_ZIP_SHA256* = "99fd83b98fa93b193d6a3b69dc74410d76e7a2b889868c54d16121cac9060344"
+  ANI_CLI_VERSION* = "v5.1.0"
+  ANI_CLI_SHA256* = "f99a1dac807004becfb732a5518a0f2ded9dc08b467805abd03df5d580becd46"
 
 type
   LogLevel = enum
@@ -211,6 +226,13 @@ type
     defaultSpeed*: float    # e.g. 1.5
     debug*: bool            # enable debug logging
 
+proc getConfigBaseDir*(): string =
+  let xdg = getEnv("XDG_CONFIG_HOME", "")
+  if xdg != "": xdg else: getHomeDir() / ".config"
+
+proc getConfigDir*(): string =
+  return getConfigBaseDir() / "play_140p"
+
 proc loadConfig*(): PlayConfig =
   result.cookies = "auto"
   result.potCli = ""
@@ -218,7 +240,7 @@ proc loadConfig*(): PlayConfig =
   result.defaultSpeed = 1.5
   result.debug = false
 
-  let configDir = getHomeDir() / ".config" / "play_140p"
+  let configDir = getConfigDir()
   let configFile = configDir / "config.json"
   if not dirExists(configDir):
     try: createDir(configDir)
@@ -415,91 +437,192 @@ const
   MAX_WATCH_SECONDS = 3600       # 60 minutes max continuous usage
   COOLDOWN_SECONDS  = 14400      # 4 hours strict cooldown lock
   USAGE_LOG_FILE    = "play140p_usage.json"
+  HISTORY_LOG_FILE  = "play140p_history.json"
 
-proc getUsageLogPath(): string =
-  return getHomeDir() / ".config" / USAGE_LOG_FILE
+proc getUsageLogPath*(): string =
+  let envOverride = getEnv("PLAY_140P_USAGE_FILE", "")
+  if envOverride != "":
+    return envOverride
+  let newPath = getConfigDir() / USAGE_LOG_FILE
+  let legacyPath = getConfigBaseDir() / USAGE_LOG_FILE
+  if fileExists(legacyPath) and not fileExists(newPath):
+    return legacyPath
+  return newPath
 
-proc checkDigitalWellbeing(): bool =
-  let logPath = getUsageLogPath()
-  let now = getTime().toUnix()
+proc getHistoryLogPath*(): string =
+  let envOverride = getEnv("PLAY_140P_HISTORY_FILE", "")
+  if envOverride != "":
+    return envOverride
+  let newPath = getConfigDir() / HISTORY_LOG_FILE
+  let legacyPath = getConfigBaseDir() / HISTORY_LOG_FILE
+  if fileExists(legacyPath) and not fileExists(newPath):
+    return legacyPath
+  return newPath
 
-  if not fileExists(logPath):
-    return true
+template withLockedFile(filePath: string, body: untyped) =
+  let lockPath = filePath & ".lock"
+  var fd: cint = -1
+  try:
+    let pDir = parentDir(filePath)
+    if not dirExists(pDir):
+      createDir(pDir)
+    fd = posix.open(cstring(lockPath), O_CREAT or O_RDWR, 0o644)
+    if fd >= 0:
+      discard flock(fd, LOCK_EX)
+  except:
+    fd = -1
 
   try:
-    let data = parseJson(readFile(logPath))
-    let totalSecs = data.getOrDefault("session_seconds").getInt(0)
-    let lockUntil = data.getOrDefault("locked_until").getInt(0)
+    body
+  finally:
+    if fd >= 0:
+      discard flock(fd, LOCK_UN)
+      discard posix.close(fd)
 
-    if now < lockUntil:
-      let remainingSecs = lockUntil - now
-      let remHours = (remainingSecs div 3600)
-      let remMins = (remainingSecs mod 3600) div 60
-      echo "\n🛑 [ADDICTION CONTROL LOCK ACTIVE]"
-      echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-      echo "⏰ Aapne 60 min (1 Ghanta) YouTube use kar liya hai!"
-      echo "🔒 System 4 ghante ke liye locked hai taaki aapka time waste na ho."
-      echo "⏳ Remaining Cooldown Time: ", remHours, " Ghante ", remMins, " Minutes."
-      echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-      return false
-    elif lockUntil != 0 and now >= lockUntil:
-      # Cooldown expired! Reset tracker cleanly
-      let resetNode = %*{
-        "session_start": now,
-        "session_seconds": 0,
-        "locked_until": 0
-      }
-      writeFile(logPath, $resetNode)
+template withLockedUsage(body: untyped) =
+  let logPath {.inject.} = getUsageLogPath()
+  withLockedFile(logPath):
+    body
+
+proc checkDigitalWellbeing*(logger: Logger = Logger()): bool =
+  let now = getTime().toUnix()
+  withLockedUsage:
+    if not fileExists(logPath):
       return true
-    elif totalSecs >= MAX_WATCH_SECONDS:
-      # Lock for 4 hours starting now
-      let newLockUntil = now + COOLDOWN_SECONDS
-      let node = %*{
-        "session_start": now,
-        "session_seconds": totalSecs,
-        "locked_until": newLockUntil
-      }
-      writeFile(logPath, $node)
-      echo "\n🛑 60-minute session limit with a 4-hour cooldown lock reached!"
-      return false
-  except:
-    discard
+
+    try:
+      let data = parseJson(readFile(logPath))
+      let totalSecs = data.getOrDefault("session_seconds").getInt(0)
+      let lockUntil = data.getOrDefault("locked_until").getInt(0)
+
+      if now < lockUntil:
+        let remainingSecs = lockUntil - now
+        let remHours = (remainingSecs div 3600)
+        let remMins = (remainingSecs mod 3600) div 60
+        echo "\n🛑 [ADDICTION CONTROL LOCK ACTIVE]"
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        echo "⏰ Aapne 60 min (1 Ghanta) YouTube use kar liya hai!"
+        echo "🔒 System 4 ghante ke liye locked hai taaki aapka time waste na ho."
+        echo "⏳ Remaining Cooldown Time: ", remHours, " Ghante ", remMins, " Minutes."
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        return false
+      elif lockUntil != 0 and now >= lockUntil:
+        # Cooldown expired! Reset tracker cleanly
+        let resetNode = %*{
+          "session_start": now,
+          "session_seconds": 0,
+          "locked_until": 0
+        }
+        writeFile(logPath, pretty(resetNode, 2))
+        return true
+      elif totalSecs >= MAX_WATCH_SECONDS:
+        # Lock for 4 hours starting now
+        let newLockUntil = now + COOLDOWN_SECONDS
+        let node = %*{
+          "session_start": now,
+          "session_seconds": totalSecs,
+          "locked_until": newLockUntil
+        }
+        writeFile(logPath, pretty(node, 2))
+        echo "\n🛑 60-minute session limit with a 4-hour cooldown lock reached!"
+        return false
+    except Exception as e:
+      logger.logWarn("Failed to read/update digital wellbeing state: " & e.msg)
 
   return true
 
-proc updateUsageTime(durationSecs: int) =
-  let logPath = getUsageLogPath()
+proc updateUsageTime*(durationSecs: int, logger: Logger = Logger()) =
   let now = getTime().toUnix()
-  var sessionStart = now
-  var totalSecs = 0
+  withLockedUsage:
+    var sessionStart = now
+    var totalSecs = 0
 
-  if fileExists(logPath):
+    if fileExists(logPath):
+      try:
+        let data = parseJson(readFile(logPath))
+        sessionStart = data.getOrDefault("session_start").getInt(now)
+        totalSecs = data.getOrDefault("session_seconds").getInt(0)
+      except Exception as e:
+        logger.logWarn("Failed to read usage log: " & e.msg)
+
+    # Reset session counter if last activity was more than 4 hours ago
+    if (now - sessionStart) > COOLDOWN_SECONDS and totalSecs < MAX_WATCH_SECONDS:
+      sessionStart = now
+      totalSecs = 0
+
+    totalSecs += durationSecs
+    var lockUntil = 0
+
+    if totalSecs >= MAX_WATCH_SECONDS:
+      lockUntil = now + COOLDOWN_SECONDS
+      echo "\n⚠️ [ADDICTION WARNING] 60 minutes limit reached! App locked for 4 hours."
+
+    let node = %*{
+      "session_start": sessionStart,
+      "session_seconds": totalSecs,
+      "locked_until": lockUntil
+    }
+    let pDir = parentDir(logPath)
+    if not dirExists(pDir): createDir(pDir)
     try:
-      let data = parseJson(readFile(logPath))
-      sessionStart = data.getOrDefault("session_start").getInt(now)
-      totalSecs = data.getOrDefault("session_seconds").getInt(0)
-    except: discard
+      writeFile(logPath, pretty(node, 2))
+    except Exception as e:
+      logger.logWarn("Failed to write usage log: " & e.msg)
 
-  # Reset session counter if last activity was more than 4 hours ago
-  if (now - sessionStart) > COOLDOWN_SECONDS and totalSecs < MAX_WATCH_SECONDS:
-    sessionStart = now
-    totalSecs = 0
+proc recordPlaybackHistory*(target: string, modeStr: string, speedVal: float, durationSecs: int, logger: Logger = Logger()) =
+  let histPath = getHistoryLogPath()
+  withLockedFile(histPath):
+    try:
+      var historyNode = newJArray()
+      if fileExists(histPath):
+        try:
+          let parsed = parseJson(readFile(histPath))
+          if parsed.kind == JArray:
+            historyNode = parsed
+        except:
+          historyNode = newJArray()
 
-  totalSecs += durationSecs
-  var lockUntil = 0
+      let item = %*{
+        "timestamp": now().format("yyyy-MM-dd HH:mm:ss"),
+        "target": target,
+        "mode": modeStr,
+        "speed": speedVal,
+        "duration_watched_secs": durationSecs
+      }
+      var newElems: seq[JsonNode] = @[item]
+      for i in 0..<min(99, historyNode.len):
+        newElems.add(historyNode[i])
+      let updatedHistory = %*newElems
+      let pDir = parentDir(histPath)
+      if not dirExists(pDir): createDir(pDir)
+      writeFile(histPath, pretty(updatedHistory, 2))
+    except Exception as e:
+      logger.logWarn("Failed to update history log: " & e.msg)
 
-  if totalSecs >= MAX_WATCH_SECONDS:
-    lockUntil = now + COOLDOWN_SECONDS
-    echo "\n⚠️ [ADDICTION WARNING] 60 minutes limit reached! App locked for 4 hours."
-
-  let node = %*{
-    "session_start": sessionStart,
-    "session_seconds": totalSecs,
-    "locked_until": lockUntil
-  }
-  let configDir = getHomeDir() / ".config"
-  createDir(configDir)
-  writeFile(logPath, $node)
+proc printHistory*() =
+  let histPath = getHistoryLogPath()
+  if not fileExists(histPath):
+    echo "📜 No playback history found."
+    return
+  try:
+    let history = parseJson(readFile(histPath))
+    if history.kind != JArray or history.len == 0:
+      echo "📜 Playback history is empty."
+      return
+    echo "\n📜 --- PLAYBACK HISTORY (Recent 15) ---"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    let count = min(15, history.len)
+    for i in 0..<count:
+      let item = history[i]
+      let ts = item.getOrDefault("timestamp").getStr("N/A")
+      let target = item.getOrDefault("target").getStr("Unknown")
+      let mode = item.getOrDefault("mode").getStr("default")
+      let speed = item.getOrDefault("speed").getFloat(1.5)
+      let dur = item.getOrDefault("duration_watched_secs").getInt(0)
+      echo " [", align($(i + 1), 2, '0'), "] ", ts, " | ", target, " | ", mode, " @ ", formatFloat(speed, ffDecimal, 2), "x (", dur, "s watched)"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+  except Exception as e:
+    echo "❌ Failed to load history: ", e.msg
 
 proc getClipboardUrl(): string =
   let clipCmds = ["wl-paste", "xclip -selection clipboard -o", "pbpaste"]
@@ -549,7 +672,9 @@ proc previewHandler(id: string, title: string, channel: string, duration: string
     let tmpDir = getTempDir()
     let imgPath = tmpDir / ("yt_thumb_" & id & ".jpg")
     if not fileExists(imgPath):
-      discard execCmdEx("curl -s -o " & quoteShell(imgPath) & " " & quoteShell(thumbUrl))
+      let curlCmd = findExe("curl")
+      if curlCmd != "":
+        discard execCmdEx(quoteShell(curlCmd) & " -s -o " & quoteShell(imgPath) & " " & quoteShell(thumbUrl))
     renderThumbnail(imgPath)
 
 proc interactiveSearchUI(query: string): string =
@@ -562,14 +687,26 @@ proc interactiveSearchUI(query: string): string =
 
   echo "Searching YouTube and preparing thumbnail UI for: \"", query, "\"..."
 
-  let args = [
-    "ytsearch10:" & query,
-    "--dump-single-json",
-    "--flat-playlist",
-    "--skip-download"
-  ]
+  var output = ""
+  var exitCode = 0
+  try:
+    let searchProcess = startProcess(
+      ytdlpCmd,
+      args = @[
+        "ytsearch10:" & query,
+        "--dump-single-json",
+        "--flat-playlist",
+        "--skip-download"
+      ],
+      options = {poUsePath}
+    )
+    output = searchProcess.outputStream.readAll()
+    exitCode = searchProcess.waitForExit()
+    searchProcess.close()
+  except OSError as e:
+    echo "Could not run yt-dlp: " & e.msg
+    return ""
 
-  let (output, exitCode) = execCmdEx(ytdlpCmd & " " & args.join(" "))
   if exitCode != 0 or output.strip() == "":
     echo "Failed to fetch search results from YouTube."
     return ""
@@ -608,11 +745,11 @@ proc interactiveSearchUI(query: string): string =
         fzfInputLines.add(title & "\t" & uploader & "\t" & duration & "\t" & id & "\t" & thumbUrl & "\t" & videoUrl)
 
     let tmpDir = getTempDir()
-    let listFile = tmpDir / "yt_fzf_list.txt"
+    let listFile = tmpDir / ("yt_fzf_list_" & $getCurrentProcessId() & ".txt")
     writeFile(listFile, fzfInputLines.join("\n"))
 
     let previewCmd = quoteShell(selfBinary) & " --internal-preview {4} {1} {2} {3} {5}"
-    let fzfScript = fzfCmd & " --delimiter='\\t' --with-nth=1,2,3 --preview=" & quoteShell(previewCmd) &
+    let fzfScript = quoteShell(fzfCmd) & " --delimiter='\\t' --with-nth=1,2,3 --preview=" & quoteShell(previewCmd) &
                  " --preview-window=right:50%:wrap --header='Use UP/DOWN arrows to navigate, ENTER to play, ESC to exit' < " & quoteShell(listFile)
 
     let (selectedLine, fzfExit) = execCmdEx(fzfScript)
@@ -719,18 +856,48 @@ proc extractTimestampFromUrl(url: string): int =
       if s > 0: return s
   return 0
 
-proc parseTimestampToken(arg: string, startSecs: var int): bool =
+proc isAllDigits(s: string): bool =
+  if s.len == 0: return false
+  for c in s:
+    if c notin Digits: return false
+  return true
+
+proc parseTimestampToken*(arg: string, startSecs: var int): bool =
   let lower = arg.toLowerAscii().strip()
   if lower.startsWith("t=") or lower.startsWith("start=") or lower.startsWith("--start=") or lower.startsWith("time="):
     let s = parseTimestampToSeconds(lower)
     if s > 0:
       startSecs = s
       return true
-  if ":" in lower and lower.len >= 3 and lower[0] in Digits:
-    let s = parseTimestampToSeconds(lower)
-    if s > 0:
-      startSecs = s
-      return true
+  if ":" in lower:
+    # Prevent aspect ratios like 16:9, 4:3, 21:9 from being recognized as timestamps without explicit prefix
+    let parts = lower.split(':')
+    if parts.len in [2, 3]:
+      var allDigits = true
+      for p in parts:
+        if not isAllDigits(p):
+          allDigits = false
+          break
+      if allDigits:
+        var validSubParts = true
+        for i in 1..<parts.len:
+          let p = parts[i]
+          if p.len != 2:
+            validSubParts = false
+            break
+          try:
+            let v = parseInt(p)
+            if v < 0 or v > 59:
+              validSubParts = false
+              break
+          except ValueError:
+            validSubParts = false
+            break
+        if validSubParts:
+          let s = parseTimestampToSeconds(lower)
+          if s > 0:
+            startSecs = s
+            return true
   elif lower.len > 1 and lower[0] in Digits and (lower.endsWith("s") or lower.endsWith("m") or lower.endsWith("h")) and not lower.endsWith("fps"):
     var valid = true
     for c in lower:
@@ -872,7 +1039,7 @@ proc runDoctorCheck*(cfg: PlayConfig, logger: Logger) =
   # 3. bgutil-pot PO Token Generator
   let potCli = ensureBgutilPot(logger, cfg.potCli)
   if potCli != "":
-    let (ok, ver) = testBgutilPotExecution(potCli)
+    let (_, ver) = testBgutilPotExecution(potCli)
     let isAarch64 = hostCPU in ["arm64", "aarch64"]
     let expectedSha = if isAarch64: BGUTIL_POT_AARCH64_SHA256 else: BGUTIL_POT_X86_64_SHA256
     let shaOk = verifySha256(potCli, expectedSha)
@@ -915,6 +1082,9 @@ proc runDoctorCheck*(cfg: PlayConfig, logger: Logger) =
     let statusStr = if dirExists(path): "Found" else: "Not found"
     echo "    - ", name, ": ", statusStr
 
+  if findExe("curl") == "":
+    echo "⚠️ \e[1;33m[!] curl not found — thumbnail downloads and auto-provisioning will be disabled.\e[0m"
+
   # Logging location
   echo "\n📁 \e[1;36mDiagnostics & Observability:\e[0m"
   echo "    Latest Log: ", logger.latestLogPath
@@ -935,7 +1105,7 @@ proc playYoutube*(target: string, speed: float, mode: PlayMode, customHeight: in
   if target.strip() == "":
     return
 
-  if not checkDigitalWellbeing():
+  if not checkDigitalWellbeing(logger):
     return
 
   if not ensureExe("mpv"):
@@ -951,15 +1121,15 @@ proc playYoutube*(target: string, speed: float, mode: PlayMode, customHeight: in
 
   let mpvCmd = findExe("mpv")
   let speedFormatted = formatFloat(speed, ffDecimal, 2)
-  let ipcSocketPath = getTempDir() / "mpv_140p_ipc.sock"
-  let logFilePath = getTempDir() / "mpv_140p_log.txt"
+  let ipcSocketPath = getTempDir() / "mpv_140p_ipc_" & $getCurrentProcessId() & ".sock"
+  let logFilePath = getTempDir() / "mpv_140p_log_" & $getCurrentProcessId() & ".txt"
 
   # Enforce automatic cutoff limit: max remaining seconds until 60 min limit is reached!
-  let logPath = getUsageLogPath()
   var usedSecs = 0
-  if fileExists(logPath):
-    try: usedSecs = parseJson(readFile(logPath)).getOrDefault("session_seconds").getInt(0)
-    except: discard
+  withLockedUsage:
+    if fileExists(logPath):
+      try: usedSecs = parseJson(readFile(logPath)).getOrDefault("session_seconds").getInt(0)
+      except: discard
 
   let remainingSecs = max(10, MAX_WATCH_SECONDS - usedSecs)
   echo "⏱️ Session Time Remaining: ", (remainingSecs div 60), " Minutes (Auto-shutoff configured)."
@@ -969,7 +1139,7 @@ proc playYoutube*(target: string, speed: float, mode: PlayMode, customHeight: in
     "--log-file=" & logFilePath,
     "--msg-level=all=v",
     "--speed=" & speedFormatted,
-    "--length=" & $remainingSecs
+    "--length=" & $(int(remainingSecs.float * speed))
   ]
 
   let potCli = ensureBgutilPot(logger, cfg.potCli)
@@ -985,8 +1155,12 @@ proc playYoutube*(target: string, speed: float, mode: PlayMode, customHeight: in
   if extractorArgParts.len > 0:
     rawOptsList.add("extractor-args=" & extractorArgParts.join(";"))
 
-  rawOptsList.add("write-sub=")
-  rawOptsList.add("write-auto-sub=")
+  let subsDir = getTempDir() / "play140p_subs"
+  try:
+    createDir(subsDir)
+  except:
+    discard
+  rawOptsList.add("paths=" & subsDir)
   rawOptsList.add("sub-langs=en.*")
   rawOptsList.add("verbose=") # Detailed yt-dlp diagnostic output in logs
 
@@ -1068,7 +1242,7 @@ proc playYoutube*(target: string, speed: float, mode: PlayMode, customHeight: in
     else:
       "bestvideo[height<=" & hStr & "]+worstaudio[format_id!*=drc]/bestvideo[width<=" & hStr & "]+worstaudio[format_id!*=drc]/bestvideo[height<=" & hStr & "]+worstaudio/bestvideo[width<=" & hStr & "]+worstaudio/bestvideo[height<=" & hStr & "]+bestaudio/bestvideo[width<=" & hStr & "]+bestaudio/worstvideo[height<=" & hStr & "]+worstaudio/worstvideo[width<=" & hStr & "]+worstaudio/worst[height<=" & hStr & "]/worst[width<=" & hStr & "]/18/worstvideo+worstaudio/worstvideo+bestaudio/worst/best"
     modeArgs = @[
-      customFmt,
+      "--ytdl-format=" & customFmt,
       "--ytdl-raw-options=" & rawOpts,
       "--slang=en,eng",
       "--sid=1"
@@ -1098,7 +1272,8 @@ proc playYoutube*(target: string, speed: float, mode: PlayMode, customHeight: in
     let process = startProcess(mpvCmd, args = args, options = {poParentStreams, poUsePath})
     let exitCode = process.waitForExit()
     let elapsed = int(getTime().toUnix() - startTime)
-    updateUsageTime(elapsed)
+    updateUsageTime(elapsed, logger)
+    recordPlaybackHistory(target, if forceProgressive: "progressive-18" else: $mode, speed, elapsed, logger)
 
     var logContent = ""
     if fileExists(logFilePath):
@@ -1185,7 +1360,7 @@ proc playYoutube*(target: string, speed: float, mode: PlayMode, customHeight: in
     echo "Error during playback: ", e.msg
     logger.logError("Exception during playback: " & e.msg)
 
-proc ensureAniCli(): bool =
+proc ensureAniCli*(): bool =
   if findExe("ani-cli") != "":
     return true
   echo "⚠️ Missing required tool: 'ani-cli'"
@@ -1201,17 +1376,25 @@ proc ensureAniCli(): bool =
   except EOFError:
     resp = "y"
 
-  if resp == "" or resp == "y" or resp == "yes":
+  if resp in ["", "y", "yes"]:
     let binDir = getHomeDir() / ".local" / "bin"
-    createDir(binDir)
+    try: createDir(binDir)
+    except: discard
     let targetPath = binDir / "ani-cli"
-    let cmd = "curl -sL https://raw.githubusercontent.com/pystardust/ani-cli/master/ani-cli -o " & quoteShell(targetPath) & " && chmod +x " & quoteShell(targetPath)
-    let code = execCmd(cmd)
+    let aniUrl = "https://raw.githubusercontent.com/pystardust/ani-cli/" & ANI_CLI_VERSION & "/ani-cli"
+    let curlCmd = if findExe("curl") != "": findExe("curl") else: "curl"
+    let code = execCmdEx(quoteShell(curlCmd) & " -sL --max-time 15 " & quoteShell(aniUrl) & " -o " & quoteShell(targetPath)).exitCode
     if code == 0 and fileExists(targetPath):
-      echo "✅ Successfully installed ani-cli"
-      return true
-    else:
-      echo "❌ Failed to download ani-cli script."
+      if verifySha256(targetPath, ANI_CLI_SHA256):
+        setFilePermissions(targetPath, {fpUserRead, fpUserWrite, fpUserExec, fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+        echo "✅ Successfully installed ani-cli (checksum verified)."
+        return true
+      else:
+        echo "❌ Checksum verification failed for ani-cli! Removing unverified script."
+        try: removeFile(targetPath)
+        except: discard
+        return false
+    echo "❌ Failed to download ani-cli script."
   return findExe("ani-cli") != ""
 
 proc searchAnimeList(query: string): seq[tuple[title: string, indexStr: string]] =
@@ -1371,28 +1554,29 @@ proc playAnime(queryInput: string, speed: float = 1.5, mode: PlayMode = modeData
       of "5": targetQuality = "1080p"
       else: targetQuality = "144p"
 
-  let logPath = getUsageLogPath()
   var usedSecs = 0
-  if fileExists(logPath):
-    try: usedSecs = parseJson(readFile(logPath)).getOrDefault("session_seconds").getInt(0)
-    except: discard
+  withLockedUsage:
+    if fileExists(logPath):
+      try: usedSecs = parseJson(readFile(logPath)).getOrDefault("session_seconds").getInt(0)
+      except: discard
 
   let remainingSecs = max(10, MAX_WATCH_SECONDS - usedSecs)
   echo "⏱️ Session Time Remaining: ", (remainingSecs div 60), " Minutes (Auto-shutoff configured)."
 
   let speedFormatted = formatFloat(speed, ffDecimal, 2)
-  let ipcSocketPath = getTempDir() / "mpv_140p_ipc.sock"
-  let logFilePath = getTempDir() / "mpv_140p_log.txt"
+  let ipcSocketPath = getTempDir() / "mpv_140p_ipc_" & $getCurrentProcessId() & ".sock"
+  let logFilePath = getTempDir() / "mpv_140p_log_" & $getCurrentProcessId() & ".txt"
 
   if fileExists(logFilePath):
     try: removeFile(logFilePath)
     except: discard
 
   let mpvExe = findExe("mpv")
-  let playerCmd = quoteShell(mpvExe) & " --input-ipc-server=" & quoteShell(ipcSocketPath) &
+  let playerCmd = quoteShell(if mpvExe != "": mpvExe else: "mpv") &
+                  " --input-ipc-server=" & quoteShell(ipcSocketPath) &
                   " --log-file=" & quoteShell(logFilePath) &
                   " --speed=" & speedFormatted &
-                  " --length=" & $remainingSecs &
+                  " --length=" & $(int(remainingSecs.float * speed)) &
                   " --user-agent=\"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\""
 
   let aniExe = findExe("ani-cli")
@@ -1416,9 +1600,10 @@ proc playAnime(queryInput: string, speed: float = 1.5, mode: PlayMode = modeData
   let startTime = getTime().toUnix()
   try:
     let process = startProcess(aniExe, args = aniArgs, env = envTable, options = {poParentStreams, poUsePath})
-    let exitCode = process.waitForExit()
+    discard process.waitForExit()
     let elapsed = int(getTime().toUnix() - startTime)
     updateUsageTime(elapsed)
+    recordPlaybackHistory("Anime: " & selectedTitle & " Ep " & epInput, "anime", speed, elapsed)
     process.close()
   except OSError as e:
     echo "❌ Error executing ani-cli playback: ", e.msg
@@ -1456,9 +1641,9 @@ proc transcribeAudio*(target: string) =
 
   if isUrlTarget:
     let ytdlpCmd = findExe("yt-dlp")
-    var (outp, code) = execCmdEx(ytdlpCmd & " -f \"ba[abr<=64]/ba[abr<=128]/worstaudio/worst\" -x --audio-format wav --postprocessor-args \"-ar 16000 -ac 1\" -o " & quoteShell(tmpWav) & " " & quoteShell(target))
+    var (_, code) = execCmdEx(quoteShell(ytdlpCmd) & " -f \"ba[abr<=64]/ba[abr<=128]/worstaudio/worst\" -x --audio-format wav --postprocessor-args \"-ar 16000 -ac 1\" -o " & quoteShell(tmpWav) & " " & quoteShell(target))
     if code != 0 or not fileExists(tmpWav):
-      let (outp2, code2) = execCmdEx(ytdlpCmd & " --no-cookies-from-browser --extractor-args \"youtube:player_client=android\" -f \"ba[abr<=64]/ba[abr<=128]/worstaudio/worst\" -x --audio-format wav --postprocessor-args \"-ar 16000 -ac 1\" -o " & quoteShell(tmpWav) & " " & quoteShell(target))
+      let (_, code2) = execCmdEx(quoteShell(ytdlpCmd) & " --no-cookies-from-browser --extractor-args \"youtube:player_client=android\" -f \"ba[abr<=64]/ba[abr<=128]/worstaudio/worst\" -x --audio-format wav --postprocessor-args \"-ar 16000 -ac 1\" -o " & quoteShell(tmpWav) & " " & quoteShell(target))
       code = code2
     extractSuccess = (code == 0 and fileExists(tmpWav))
   else:
@@ -1466,7 +1651,7 @@ proc transcribeAudio*(target: string) =
     if not fileExists(target):
       echo "❌ Error: File not found: ", target
       return
-    let (outp, code) = execCmdEx(ffmpegCmd & " -y -i " & quoteShell(target) & " -ar 16000 -ac 1 " & quoteShell(tmpWav))
+    let (_, code) = execCmdEx(quoteShell(ffmpegCmd) & " -y -i " & quoteShell(target) & " -ar 16000 -ac 1 " & quoteShell(tmpWav))
     extractSuccess = (code == 0 and fileExists(tmpWav))
 
   if not extractSuccess:
@@ -1547,7 +1732,7 @@ sys.exit(1)
   let tmpScript = getTempDir() / ("transcribe_script_" & $getTime().toUnix() & ".py")
   writeFile(tmpScript, pyScript)
 
-  let (outp, code) = execCmdEx(pyCmd & " " & quoteShell(tmpScript) & " " & quoteShell(tmpWav))
+  let (outp, code) = execCmdEx(quoteShell(pyCmd) & " " & quoteShell(tmpScript) & " " & quoteShell(tmpWav))
 
   if fileExists(tmpScript): removeFile(tmpScript)
   if fileExists(tmpWav): removeFile(tmpWav)
@@ -1560,25 +1745,26 @@ sys.exit(1)
     echo "❌ Transcription failed:"
     echo outp.strip()
 
-proc printStatus() =
-  let logPath = getUsageLogPath()
-  if fileExists(logPath):
-    try:
-      let d = parseJson(readFile(logPath))
-      let sec = d.getOrDefault("session_seconds").getInt(0)
-      let lock = d.getOrDefault("locked_until").getInt(0)
-      let now = getTime().toUnix()
-      echo "📊 Total Session Usage: ", (sec div 60), " / 60 mins."
-      if now < lock:
-        echo "🔒 App Locked: ", (lock - now) div 60, " mins remaining in 4-hour cooldown."
-      else:
-        echo "✅ App Active & Ready to use."
-    except: discard
-  else:
-    echo "📊 Total Session Usage: 0 / 60 mins. (App Ready)"
+proc printStatus*() =
+  withLockedUsage:
+    if fileExists(logPath):
+      try:
+        let d = parseJson(readFile(logPath))
+        let sec = d.getOrDefault("session_seconds").getInt(0)
+        let lock = d.getOrDefault("locked_until").getInt(0)
+        let now = getTime().toUnix()
+        echo "📊 Total Session Usage: ", (sec div 60), " / 60 mins."
+        if now < lock:
+          echo "🔒 App Locked: ", (lock - now) div 60, " mins remaining in 4-hour cooldown."
+        else:
+          echo "✅ App Active & Ready to use."
+      except: discard
+    else:
+      echo "📊 Total Session Usage: 0 / 60 mins. (App Ready)"
 
 proc displayHelpScreen() =
-  echo """play_140p - Simple & Clean Terminal Media Player & Utility Hub
+  echo "play_140p v" & PLAY_140P_VERSION & " - Simple & Clean Terminal Media Player & Utility Hub"
+  echo """
 
 💡 CORE PHILOSOPHY
   Distraction-free, minimal-bandwidth terminal video playback and audio tools with automatic digital wellbeing.
@@ -1588,20 +1774,25 @@ proc displayHelpScreen() =
   play_140p                                Auto-play URL from clipboard or launch main menu
   play_140p menu                           Launch the interactive fzf menu
   play_140p --self-test / --doctor         Run standalone environment & health diagnosis
+  play_140p -v / --version                 Display version information
+  play_140p history                        Display recent playback history log
+  play_140p status                         Check 60-minute session usage time and lock status
   play_140p anime <query> [resolution] [speed] Search & Stream Anime (via ani-cli backend)
   play_140p <url|query> [--no-cookies] [resolution] [speed] Stream video or search YouTube
   play_140p audio <url|query>              Audio-only streaming mode
   play_140p transcribe <file|url>          Transcribe speech to text using Python SpeechRecognition/Whisper
   play_140p convert [args...]              Batch audio conversion (via audioconvert)
   play_140p imgconvert [args...]           Image conversion and scaling (via nim_convert)
-  play_140p status                         Check 60-minute session usage time and lock status
 
 ⚙️ PRODUCTION FEATURES
   - Logging & Observability: Diagnostic run logs saved to ~/.cache/play_140p/logs/play_140p_latest.log.
   - Retry with Backoff: Exponential backoff (1s, 2s, 4s...) on YouTube 403 blocks to allow CDN limits to clear.
   - Configuration File: External defaults configurable via ~/.config/play_140p/config.json.
+  - State Files Directory: Tracking and usage files moved to ~/.config/play_140p/ with legacy fallback.
+  - POSIX File Locking: Safe multi-process concurrent updates to play140p_usage.json via flock.
+  - Subtitle Isolation: Subtitles safely redirected to /tmp/play140p_subs without polluting CWD.
   - Environment Overrides: PLAY_140P_COOKIES, PLAY_140P_POT_CLI, PLAY_140P_FORMAT, PLAY_140P_SPEED, PLAY_140P_DEBUG.
-  - Version Pinning & Checksums: Verified bgutil-pot v0.8.1 with SHA-256 integrity validation.
+  - Version Pinning & Checksums: Verified bgutil-pot v0.8.1 and ani-cli v5.1.0 with SHA-256 integrity validation.
   - Graceful Redundancy: Seamless automatic fallbacks to progressive Format 18 and mobile clients if POT fails.
 
 📺 RESOLUTIONS & SPEED
@@ -1610,11 +1801,12 @@ proc displayHelpScreen() =
   - <N>p (e.g., 360p, 480p, 720p, 1080p): Custom resolution limit.
   - hq / max: High quality mode (best available resolution).
   - audio: Audio-only playback with no video rendering.
-  - speed: Speed factor (e.g. 1x, 1.25x, 1.5x, 2x or numeric 1.5, 2).
+  - speed: Speed factor (e.g. 1x, 1.25x, 1.5x, 2x or numeric 1.5, 2.0).
   - --no-cookies / -nc: Bypass browser cookies to avoid YouTube TV downgraded player limits.
 
 💡 EXAMPLES
   play_140p --doctor
+  play_140p history
   play_140p URL
   play_140p URL --no-cookies
   play_140p "URL&t=525s"                 (Quote URLs with '&' in bash, or use t=525s)
@@ -1623,7 +1815,7 @@ proc displayHelpScreen() =
   play_140p URL 240p
   play_140p URL 240p 1.5x
   play_140p URL 1080p 2x
-  play_140p "nim programming tutorial" 144p 1x
+  play_140p "nim programming tutorial" 144p 1.5x
   play_140p anime "Naruto" 144p 1.5x
   play_140p transcribe audio.mp3
   play_140p status
@@ -1638,8 +1830,9 @@ proc launchInteractiveMenu*(cfg: PlayConfig, logger: Logger) =
     "🖼️ 5. Convert / Scale Image File",
     "📊 6. Check Digital Wellbeing & Usage Status",
     "🩺 7. Run System Health Check (--doctor)",
-    "❓ 8. Display Help & Keyboard Shortcuts",
-    "🚪 9. Exit"
+    "📜 8. View Playback History",
+    "❓ 9. Display Help & Keyboard Shortcuts",
+    "🚪 10. Exit"
   ]
 
   var selectedIndex = -1
@@ -1666,13 +1859,13 @@ proc launchInteractiveMenu*(cfg: PlayConfig, logger: Logger) =
     for i, opt in options:
       echo " [", i + 1, "] ", opt
     echo "=========================================="
-    stdout.write "Select an option [1-9]: "
+    stdout.write "Select an option [1-10]: "
     stdout.flushFile()
     var inputStr = ""
     try:
       inputStr = readLine(stdin).strip()
     except EOFError:
-      inputStr = "9"
+      inputStr = "10"
     try:
       let idx = parseInt(inputStr) - 1
       if idx >= 0 and idx < options.len:
@@ -1744,13 +1937,15 @@ proc launchInteractiveMenu*(cfg: PlayConfig, logger: Logger) =
     printStatus()
   of 6: # System Health Check
     runDoctorCheck(cfg, logger)
-  of 7: # Display Help
+  of 7: # View History
+    printHistory()
+  of 8: # Display Help
     displayHelpScreen()
   else:
     echo "Goodbye!"
 
-proc parseResAndSpeedToken(arg: string, mode: var PlayMode, speed: var float, customHeight: var int, customQuality: var string): bool =
-  let lowerArg = arg.toLowerAscii()
+proc parseResAndSpeedToken*(arg: string, mode: var PlayMode, speed: var float, customHeight: var int, customQuality: var string): bool =
+  let lowerArg = arg.toLowerAscii().strip()
   if lowerArg in ["audio", "music", "a", "sound"]:
     mode = modeAudioOnly
     return true
@@ -1766,52 +1961,46 @@ proc parseResAndSpeedToken(arg: string, mode: var PlayMode, speed: var float, cu
     mode = mode240p
     customQuality = "240p"
     return true
-  elif lowerArg.endsWith("p") and (block:
-    var isH = false
+  elif lowerArg.endsWith("p"):
+    let prefix = lowerArg[0..^2]
+    if isAllDigits(prefix):
+      try:
+        let h = parseInt(prefix)
+        if h > 0:
+          customQuality = lowerArg
+          if h in [140, 144]:
+            mode = modeDataSaver
+          elif h == 240:
+            mode = mode240p
+          else:
+            mode = modeCustom
+            customHeight = h
+          return true
+      except ValueError:
+        discard
+  elif lowerArg.endsWith("x"):
+    let prefix = lowerArg[0..^2]
     try:
-      let h = parseInt(lowerArg[0..^2])
-      if h > 0: isH = true
-    except ValueError: isH = false
-    isH):
-    let h = parseInt(lowerArg[0..^2])
-    customQuality = lowerArg
-    if h in [140, 144]:
-      mode = modeDataSaver
-    elif h == 240:
-      mode = mode240p
-    else:
-      mode = modeCustom
-      customHeight = h
-    return true
-  elif lowerArg.endsWith("x") and (block:
-    var isS = false
-    try:
-      discard parseFloat(lowerArg[0..^2])
-      isS = true
-    except ValueError: isS = false
-    isS):
-    speed = parseFloat(lowerArg[0..^2])
-    return true
-  elif (block:
-    var isF = false
+      let s = parseFloat(prefix)
+      if s > 0.0 and s <= 10.0:
+        speed = s
+        return true
+    except ValueError:
+      discard
+  else:
     try:
       let val = parseFloat(lowerArg)
-      if val > 0.0 and val <= 10.0: isF = true
-    except ValueError: isF = false
-    isF):
-    speed = parseFloat(lowerArg)
-    return true
+      if "." in lowerArg and val > 0.0 and val <= 10.0:
+        speed = val
+        return true
+    except ValueError:
+      discard
   return false
 
 proc main() =
-  let cfg = loadConfig()
-  var logger = initLogger(cfg.debug)
-  syncInstalledBinary(logger)
-
   let rawArgs = commandLineParams()
-  logger.logInfo("play_140p launched with arguments: " & rawArgs.join(" "))
-  logger.logInfo("Active configuration: format=" & cfg.defaultFormat & ", speed=" & $cfg.defaultSpeed & ", cookies=" & cfg.cookies & ", debug=" & $cfg.debug)
 
+  # Fast-path internal preview handler for fzf before any logger / config initialization
   if rawArgs.len >= 5 and rawArgs[0] == "--internal-preview":
     let id = rawArgs[1]
     let title = rawArgs[2]
@@ -1821,7 +2010,20 @@ proc main() =
     previewHandler(id, title, channel, duration, thumbUrl)
     quit(0)
 
-  if not checkDigitalWellbeing():
+  if rawArgs.len >= 1:
+    let firstArg = rawArgs[0].toLowerAscii().strip()
+    if firstArg in ["-v", "--version", "version"]:
+      echo "play_140p v" & PLAY_140P_VERSION
+      quit(0)
+
+  let cfg = loadConfig()
+  var logger = initLogger(cfg.debug)
+  syncInstalledBinary(logger)
+
+  logger.logInfo("play_140p launched with arguments: " & rawArgs.join(" "))
+  logger.logInfo("Active configuration: format=" & cfg.defaultFormat & ", speed=" & $cfg.defaultSpeed & ", cookies=" & cfg.cookies & ", debug=" & $cfg.debug)
+
+  if not checkDigitalWellbeing(logger):
     quit(1)
 
   randomize()
@@ -1836,7 +2038,7 @@ proc main() =
       launchInteractiveMenu(cfg, logger)
       quit(0)
 
-  let firstArg = rawArgs[0].toLowerAscii()
+  let firstArg = rawArgs[0].toLowerAscii().strip()
 
   if firstArg in ["--self-test", "-self-test", "--doctor", "-doctor", "doctor", "selftest"]:
     runDoctorCheck(cfg, logger)
@@ -1850,6 +2052,14 @@ proc main() =
     displayHelpScreen()
     quit(0)
 
+  if firstArg in ["history", "--history"]:
+    printHistory()
+    quit(0)
+
+  if firstArg in ["status", "-s", "--status"]:
+    printStatus()
+    quit(0)
+
   if firstArg in ["anime", "ani", "a"]:
     var speed = cfg.defaultSpeed
     var mode = modeDataSaver
@@ -1857,10 +2067,25 @@ proc main() =
     var queryParts: seq[string] = @[]
     var customHeight = 0
 
-    for i in 1..<rawArgs.len:
+    var i = 1
+    while i < rawArgs.len:
       let arg = rawArgs[i]
+      let lowerArg = arg.toLowerAscii().strip()
+      if (lowerArg == "--speed" or lowerArg == "-sp") and i + 1 < rawArgs.len:
+        let nextArg = rawArgs[i + 1].toLowerAscii().strip()
+        let cleanVal = if nextArg.endsWith("x"): nextArg[0..^2] else: nextArg
+        try:
+          let sVal = parseFloat(cleanVal)
+          if sVal > 0.0 and sVal <= 10.0:
+            speed = sVal
+        except ValueError:
+          discard
+        inc i, 2
+        continue
+
       if not parseResAndSpeedToken(arg, mode, speed, customHeight, customQuality):
         queryParts.add(arg)
+      inc i
 
     let queryStr = queryParts.join(" ").strip()
     playAnime(queryStr, speed, mode, customQuality)
@@ -1871,10 +2096,6 @@ proc main() =
       echo "❌ Error: Please specify audio file or URL to transcribe."
       quit(1)
     transcribeAudio(rawArgs[1])
-    quit(0)
-
-  if firstArg in ["status", "-s", "--status"]:
-    printStatus()
     quit(0)
 
   if firstArg in ["convert", "audioconvert"]:
@@ -1943,19 +2164,35 @@ proc main() =
   var isExplicitSearch = (firstArg == "search")
   let startIdx = if isExplicitSearch: 1 else: 0
 
-  for i in startIdx..<rawArgs.len:
+  var i = startIdx
+  while i < rawArgs.len:
     let arg = rawArgs[i]
     let lowerArg = arg.toLowerAscii().strip()
     if lowerArg in ["--no-cookies", "--nocookies", "-nc", "--no-cookie"]:
       noCookies = true
+      inc i
       continue
     if lowerArg in ["--cookies", "--cookie"]:
       noCookies = false
+      inc i
+      continue
+    if (lowerArg == "--speed" or lowerArg == "-sp") and i + 1 < rawArgs.len:
+      let nextArg = rawArgs[i + 1].toLowerAscii().strip()
+      let cleanVal = if nextArg.endsWith("x"): nextArg[0..^2] else: nextArg
+      try:
+        let sVal = parseFloat(cleanVal)
+        if sVal > 0.0 and sVal <= 10.0:
+          speed = sVal
+      except ValueError:
+        discard
+      inc i, 2
       continue
     if parseTimestampToken(arg, startSecs):
+      inc i
       continue
     if not parseResAndSpeedToken(arg, mode, speed, customHeight, customQuality):
       queryParts.add(arg)
+    inc i
 
   let queryOrUrl = queryParts.join(" ").strip()
 
