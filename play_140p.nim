@@ -1918,8 +1918,8 @@ proc launchInteractiveMenu*(cfg: PlayConfig, logger: Logger) =
       let candidates = [
         findExe("nim_convert"),
         findExe("img_wrapper"),
-        "/home/narayanas/nim_img_tools/nim_convert",
-        "/home/narayanas/nim_img_tools/img_wrapper",
+        getHomeDir() / "nim_img_tools/nim_convert",
+        getHomeDir() / "nim_img_tools/img_wrapper",
         getAppDir() / "nim_convert",
         getAppDir() / "img_wrapper"
       ]
@@ -2124,8 +2124,8 @@ proc main() =
     let candidates = [
       findExe("nim_convert"),
       findExe("img_wrapper"),
-      "/home/narayanas/nim_img_tools/nim_convert",
-      "/home/narayanas/nim_img_tools/img_wrapper",
+      getHomeDir() / "nim_img_tools/nim_convert",
+      getHomeDir() / "nim_img_tools/img_wrapper",
       getAppDir() / "nim_convert",
       getAppDir() / "img_wrapper"
     ]
